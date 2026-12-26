@@ -1,0 +1,12 @@
+{
+  "suspicious_case": {
+    "job_url": "https://fast-intern-hiring.example.com/offer",
+    "job_description": "Company: GlobalTech Internships\nRole: Remote Software Engineering Intern\nEarn $2,500 weekly with no experience needed! Instant offer after Telegram interview. A refundable registration fee of $49 and training fee of $99 are required before onboarding. Send your passport copy and bank account details to hr.globaltech@gmail.com.",
+    "recruiter_email": "hr.globaltech@gmail.com"
+  },
+  "legitimate_case": {
+    "job_url": "https://careers.acme-cloud.example.com/jobs/123",
+    "job_description": "Company: Acme Cloud Inc.\nRole: Backend Engineering Intern\nStipend: Competitive monthly internship stipend. Apply through our official careers portal. Standard technical and behavioral interview rounds.",
+    "recruiter_email": "talent@acme-cloud.example.com"
+  }
+}
