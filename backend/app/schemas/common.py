@@ -50,6 +50,8 @@ class HealthResponse(BaseModel):
     database: str
     database_connected: bool
     you_api_configured: bool
+    groq_api_configured: bool = False
+    gemini_api_configured: bool = False
     timestamp: datetime = Field(default_factory=utc_now)
 
 

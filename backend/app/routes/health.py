@@ -36,4 +36,6 @@ async def health_check() -> HealthResponse:
         database=settings.mongodb_db_name,
         database_connected=db_ok,
         you_api_configured=settings.has_you_api_key,
+        groq_api_configured=settings.has_groq_api_key,
+        gemini_api_configured=settings.has_gemini_api_key,
     )

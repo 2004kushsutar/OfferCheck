@@ -1,38 +1,24 @@
+import logging
 import re
 import uuid
-from typing import Any, Dict, Optional
+from typing import List, Optional
 
 from app.database.repositories.chat_repo import ChatRepository
 from app.database.repositories.job_repo import JobRepository
 from app.database.repositories.report_repo import ReportRepository
 from app.schemas.chat import ChatMessageCreateRequest, ChatMessageCreateResponse, ChatMessageSchema
-from app.schemas.common import JobStatus, utc_now
+from app.schemas.common import JobStatus, NormalizedEvidence, utc_now
 from app.services.investigation_runner import schedule_investigation_job
+from app.services.response_generator import (
+    LLMServiceError,
+    generate_conversational_reply,
+    needs_fresh_research,
+)
 from app.services.you_common import YouAPIError
 from app.services.you_search import search_web_evidence
 from app.utils.security import UnsafeURLError, extract_first_url, validate_public_http_url
 
-
-FOLLOWUP_KEYWORDS = (
-    "why",
-    "score",
-    "risk",
-    "warning",
-    "indicator",
-    "source",
-    "evidence",
-    "safe",
-    "legit",
-    "legitimate",
-    "recommend",
-    "report",
-    "this job",
-    "this company",
-    "this offer",
-    "this recruiter",
-    "positive",
-    "confidence",
-)
+logger = logging.getLogger(__name__)
 
 
 def _looks_like_job_description(text: str) -> bool:
@@ -55,61 +41,6 @@ def _looks_like_job_description(text: str) -> bool:
     return sum(1 for m in job_markers if m in lower) >= 2
 
 
-def _is_report_followup(text: str) -> bool:
-    lower = text.lower()
-    return any(kw in lower for kw in FOLLOWUP_KEYWORDS)
-
-
-def _answer_from_report(question: str, report: Dict[str, Any]) -> str:
-    lower = question.lower()
-    company = report.get("company", "the company")
-    title = report.get("job_title", "the role")
-    score = report.get("risk_score", 0)
-    level = report.get("risk_level", "Moderate Risk")
-    findings = report.get("findings", [])
-    positives = report.get("positive_indicators", [])
-
-    if "why" in lower or "score" in lower or "risk" in lower or "warning" in lower:
-        lines = [
-            f"For **{title}** at **{company}**, the risk score is **{score}/100 ({level})**.",
-            f"\n{report.get('score_explanation', '')}",
-        ]
-        if findings:
-            lines.append("\n**Key warning signs detected:**")
-            for f in findings:
-                excerpt = f" — *\"{f['evidence_excerpt']}\"*" if f.get("evidence_excerpt") else ""
-                lines.append(f"- **{f['title']}** (+{f['weight']} pts): {f['description']}{excerpt}")
-        else:
-            lines.append("\nNo specific fraud warning signs were matched in the analyzed evidence.")
-        if positives:
-            lines.append("\n**Positive indicators:**")
-            for p in positives:
-                lines.append(f"- **{p['title']}** (-{p['weight']} pts): {p['description']}")
-        return "\n".join(lines)
-
-    if "source" in lower or "evidence" in lower:
-        sources = report.get("sources", [])
-        if not sources:
-            return f"No external sources were persisted for **{title}** at **{company}**."
-        lines = [f"Here are the top evidence sources used for **{company}** ({len(sources)} total):"]
-        for s in sources[:6]:
-            lines.append(f"- [{s['title']}]({s['url']}) ({s['source_type']})")
-        return "\n".join(lines)
-
-    if "recommend" in lower or "safe" in lower or "legit" in lower or "apply" in lower:
-        return (
-            f"**Recommendation for {title} at {company} ({level}, {score}/100):**\n\n"
-            f"{report.get('recommendation', '')}\n\n"
-            f"Confidence is **{report.get('confidence', 'Medium')}** with **{report.get('evidence_coverage', 0)}%** evidence coverage."
-        )
-
-    return (
-        f"Based on the verification report for **{title}** at **{company}** ({level}, {score}/100):\n\n"
-        f"{report.get('summary', '')}\n\n"
-        f"{report.get('recommendation', '')}"
-    )
-
-
 async def handle_user_message(
     session_id: str,
     payload: ChatMessageCreateRequest,
@@ -117,7 +48,7 @@ async def handle_user_message(
     job_repo: JobRepository,
     report_repo: ReportRepository,
 ) -> ChatMessageCreateResponse:
-    """Process a user chat message: start an investigation, answer a report follow-up, or run general company Q&A."""
+    """Process a user chat message: start an investigation or generate a contextual Groq response."""
     session = await chat_repo.get_session(session_id)
     if not session:
         raise KeyError(f"Chat session '{session_id}' not found.")
@@ -213,50 +144,44 @@ async def handle_user_message(
             session_title=new_title,
         )
 
-    # 2. Check if this is a follow-up to an active report in the session
+    # 2. Conversational follow-up or general question powered by Groq + You.com
+    history = await chat_repo.get_messages(session_id, limit=12)
     active_report_id = session.get("active_report_id")
-    if active_report_id and _is_report_followup(payload.content):
+    report_doc = None
+    evidence_sources: List[dict] = []
+
+    if active_report_id:
         report_doc = await report_repo.get_report(active_report_id)
         if report_doc:
-            report_doc["sources"] = await report_repo.get_sources_for_report(active_report_id)
-            reply_text = _answer_from_report(payload.content, report_doc)
-            assistant_msg_doc = {
-                "message_id": f"msg_{uuid.uuid4().hex[:12]}",
-                "session_id": session_id,
-                "role": "assistant",
-                "content": reply_text,
-                "report_id": active_report_id,
-                "created_at": utc_now(),
-            }
-            await chat_repo.add_message(assistant_msg_doc)
-            return ChatMessageCreateResponse(
-                user_message=ChatMessageSchema(**user_msg_doc),
-                assistant_message=ChatMessageSchema(**assistant_msg_doc),
-                report_id=active_report_id,
-                session_title=session.get("title", "Investigation"),
-            )
+            evidence_sources = await report_repo.get_sources_for_report(active_report_id)
 
-    # 3. General question (e.g. "Verify Acme Corp" or general recruitment safety question)
-    # Do NOT apply previous job's findings to an unrelated question!
+    fresh_results: Optional[List[NormalizedEvidence]] = None
+    if needs_fresh_research(payload.content, report_doc):
+        company = (report_doc or {}).get("company", "")
+        search_query = (
+            f"{company} {payload.content}"
+            if company and company != "Unknown Company"
+            else payload.content
+        )
+        try:
+            fresh_results = await search_web_evidence(search_query, count=5, query_hint="general")
+        except YouAPIError as exc:
+            logger.warning("Fresh You.com search failed during follow-up: %s", exc)
+
     try:
-        search_results = await search_web_evidence(payload.content, count=4, query_hint="general")
-        if search_results:
-            lines = ["Here is what I found from live web search:"]
-            for ev in search_results[:4]:
-                lines.append(f"- **[{ev.title}]({ev.url})**: {ev.evidence_summary}")
-            lines.append(
-                "\nIf you'd like a full risk score and verification report, paste the **job listing URL** or **full job description**."
-            )
-            reply_text = "\n".join(lines)
-        else:
-            reply_text = (
-                "I couldn't find specific web results for that query. "
-                "Paste a **job listing URL** or **job description** to run a full OfferCheck investigation."
-            )
-    except YouAPIError as exc:
+        reply_text = await generate_conversational_reply(
+            user_question=payload.content,
+            report=report_doc,
+            evidence_sources=evidence_sources,
+            conversation_history=history,
+            fresh_search_results=fresh_results,
+        )
+    except LLMServiceError as exc:
+        logger.error("Gemini response generation failed: %s", exc)
         reply_text = (
-            f"I couldn't run a live web search right now ({exc}). "
-            "You can still paste a job URL or description once `YDC_API_KEY` is configured."
+            f"I couldn't generate an AI response right now because the Gemini service returned an error:\n\n"
+            f"> {exc}\n\n"
+            f"Please check `GEMINI_API_KEY` and `GEMINI_MODEL` in `backend/.env` and try again."
         )
 
     new_title = session.get("title", "New Investigation")
@@ -269,11 +194,14 @@ async def handle_user_message(
         "session_id": session_id,
         "role": "assistant",
         "content": reply_text,
+        "report_id": active_report_id,
         "created_at": utc_now(),
     }
     await chat_repo.add_message(assistant_msg_doc)
+
     return ChatMessageCreateResponse(
         user_message=ChatMessageSchema(**user_msg_doc),
         assistant_message=ChatMessageSchema(**assistant_msg_doc),
+        report_id=active_report_id,
         session_title=new_title,
     )

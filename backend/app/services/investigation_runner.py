@@ -10,6 +10,7 @@ from app.database.repositories.job_repo import JobRepository
 from app.database.repositories.report_repo import ReportRepository
 from app.schemas.common import JobStatus, NormalizedEvidence, SourceType, utc_now
 from app.services.verification import evaluate_verification
+from app.services.response_generator import LLMServiceError, generate_investigation_summary
 from app.services.you_common import YouAPIError, YouConfigurationError
 from app.services.you_extract import extract_url_evidence
 from app.services.you_research import run_deep_research
@@ -100,11 +101,14 @@ async def run_investigation_job(
             job_url, job_description, company_name, job_title, extracted_title
         )
 
-        # Step 2: Searching for company information
+        # Step 2: Employer verification (official website & careers portal)
         await set_progress("Searching for company information", 35)
         try:
+            company_query = f'"{subject_company}" official website careers'
+            if subject_role and subject_role != "job offer":
+                company_query = f'"{subject_company}" careers "{subject_role}"'
             company_results = await search_web_evidence(
-                query=f'"{subject_company}" official website careers',
+                query=company_query,
                 count=6,
                 query_hint="company",
             )
@@ -115,22 +119,23 @@ async def run_investigation_job(
             api_warnings.append(f"Company web search failed: {exc}")
         steps_completed.append("Searching for company information")
 
-        # Step 3: Investigating recruiter details & scam reports
+        # Step 3: Recruiter & official job posting verification
         await set_progress("Investigating recruiter details", 55)
-        scam_query = f'"{subject_company}" job scam OR recruitment fraud OR review'
         if recruiter_email and "@" in recruiter_email:
-            scam_query = f'"{recruiter_email}" OR {scam_query}'
+            recruiter_query = f'"{recruiter_email}" "{subject_company}"'
+        else:
+            recruiter_query = f'"{subject_company}" "{subject_role}" official careers job posting'
         try:
-            scam_results = await search_web_evidence(
-                query=scam_query,
-                count=6,
-                query_hint="scam",
+            recruiter_results = await search_web_evidence(
+                query=recruiter_query,
+                count=5,
+                query_hint="company",
             )
-            evidence_items.extend(scam_results)
+            evidence_items.extend(recruiter_results)
         except YouConfigurationError:
             raise
         except YouAPIError as exc:
-            api_warnings.append(f"Recruiter/scam search failed: {exc}")
+            api_warnings.append(f"Recruiter/posting search failed: {exc}")
 
         # Optionally extract the top official company/careers URL discovered
         for ev in list(evidence_items):
@@ -147,15 +152,15 @@ async def run_investigation_job(
         # Step 4: Checking suspicious recruitment indicators (You.com Research API)
         await set_progress("Checking suspicious recruitment indicators", 75)
         research_prompt = (
-            f"Investigate the legitimacy of this job/internship opportunity.\n"
+            f"Verify this job/internship opportunity across three areas:\n"
             f"Company: {subject_company}\n"
             f"Role: {subject_role}\n"
             f"Job URL: {job_url or 'Not provided'}\n"
             f"Recruiter Email: {recruiter_email or 'Not provided'}\n"
             f"Excerpt of Job Description: {(job_description or '')[:2500]}\n\n"
-            f"Check: 1) Does the company have a verifiable official website and careers page? "
-            f"2) Are there credible scam reports or complaints? "
-            f"3) Are there conflicting details or suspicious recruitment practices?"
+            f"A. Employer verification: Does the company legally exist with an official website, and is this role/job ID on its official careers portal?\n"
+            f"B. Job posting verification: Does the description/eligibility match official listings, is salary realistic, and is the application URL legitimate?\n"
+            f"C. Recruiter verification: Is the recruiter associated with the company using an official domain, and are there any requests for money or sensitive documents?"
         )
         try:
             research_res = await run_deep_research(research_prompt, research_effort="standard")
@@ -211,18 +216,26 @@ async def run_investigation_job(
                     "title": session_title,
                 },
             )
+            history = await chat_repo.get_messages(session_id, limit=8)
+            try:
+                summary_text = await generate_investigation_summary(
+                    report=report,
+                    conversation_history=history,
+                )
+            except LLMServiceError as exc:
+                logger.warning("Gemini summary generation failed for job %s: %s", job_id, exc)
+                summary_text = (
+                    f"Investigation completed for **{report.job_title}** at **{report.company}** "
+                    f"(Risk Score: {report.risk_score}/100 — {report.risk_level.value}).\n\n"
+                    f"The full structured report is available in the Verification Panel. "
+                    f"*(Note: Gemini conversational summary could not be generated: {exc})*"
+                )
+
             assistant_msg = {
                 "message_id": f"msg_{uuid.uuid4().hex[:12]}",
                 "session_id": session_id,
                 "role": "assistant",
-                "content": (
-                    f"Investigation completed for **{report.job_title}** at **{report.company}**.\n\n"
-                    f"**Risk Assessment:** {report.risk_level.value} ({report.risk_score}/100) · "
-                    f"**Confidence:** {report.confidence.value} ({report.evidence_coverage}% coverage)\n\n"
-                    f"{report.recommendation}\n\n"
-                    f"You can inspect the full findings, evidence sources, and score breakdown in the verification panel, "
-                    f"or ask me follow-up questions about this report."
-                ),
+                "content": summary_text,
                 "report_id": report.report_id,
                 "job_id": job_id,
                 "created_at": utc_now(),

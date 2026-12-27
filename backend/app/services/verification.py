@@ -211,17 +211,47 @@ def evaluate_verification(
         company_hint, title_hint, job_url, job_description, evidence_items
     )
 
-    # Build searchable text corpora with source attribution
-    corpora: List[Tuple[str, str, Optional[NormalizedEvidence]]] = []
+    # Build separate corpora:
+    # 1. direct_corpora: ONLY user-provided job_description, recruiter_email, and extracted JOB_LISTING.
+    #    Direct offer red flags (fees, deposits, SSN/bank requests, WhatsApp interviews) must ONLY match here,
+    #    never in external scam-education articles!
+    # 2. external_corpora: WEB_SEARCH, SCAM_REPORT, DEEP_RESEARCH, COMPANY_WEBSITE, CAREERS_PAGE.
+    direct_corpora: List[Tuple[str, str]] = []
+    external_corpora: List[Tuple[str, str, Optional[NormalizedEvidence]]] = []
+
     if job_description:
-        corpora.append((job_description, job_url or "user-provided-description", None))
+        direct_corpora.append((job_description, job_url or "user-provided-description"))
     if recruiter_email:
-        corpora.append((f"Recruiter email: {recruiter_email}", "user-provided-recruiter", None))
+        direct_corpora.append((f"Recruiter email: {recruiter_email}", "user-provided-recruiter"))
+
     for ev in evidence_items:
         text_block = f"{ev.title}\n{ev.evidence_summary}\n{ev.extracted_content}"
-        corpora.append((text_block, ev.url, ev))
+        if ev.source_type == SourceType.JOB_LISTING:
+            direct_corpora.append((text_block, ev.url))
+        else:
+            external_corpora.append((text_block, ev.url, ev))
+
     if research_markdown:
-        corpora.append((research_markdown, "you.com/research-synthesis", None))
+        external_corpora.append((research_markdown, "you.com/research-synthesis", None))
+
+    DIRECT_ONLY_INDICATORS = {
+        "upfront_registration_fee",
+        "training_onboarding_fee",
+        "security_deposit",
+        "unrealistic_salary",
+        "suspicious_recruiter_email",
+        "sensitive_document_request",
+        "suspicious_interview_process",
+    }
+
+    SCAM_EDUCATION_DOMAINS = {
+        "ftc.gov",
+        "consumer.ftc.gov",
+        "usa.gov",
+        "ic3.gov",
+        "linkedin.com",
+        "indeed.com",
+    }
 
     findings_map: Dict[str, FindingItem] = {}
     positives_map: Dict[str, PositiveIndicatorItem] = {}
@@ -232,9 +262,19 @@ def evaluate_verification(
         matched_urls: List[str] = []
         best_excerpt: Optional[str] = None
 
-        for text_block, src_url, ev in corpora:
+        if rule["indicator_id"] in DIRECT_ONLY_INDICATORS:
+            search_space = [(txt, url, None) for txt, url in direct_corpora]
+        else:
+            search_space = external_corpora
+
+        for text_block, src_url, ev in search_space:
             if not text_block:
                 continue
+            # Skip generic scam-education / official help pages when checking fraud reports
+            if rule["indicator_id"] in ("credible_fraud_reports", "fake_or_misleading_website"):
+                ev_domain = (ev.domain if ev else "") or extract_domain(src_url)
+                if ev_domain in SCAM_EDUCATION_DOMAINS or "scam-awareness" in src_url.lower() or "security" in src_url.lower():
+                    continue
             for pat in rule["patterns"]:
                 m = re.search(pat, text_block, re.IGNORECASE)
                 if m:

@@ -18,18 +18,20 @@ class MongoDBManager:
 
     async def connect(self) -> None:
         settings = get_settings()
-        self.client = AsyncIOMotorClient(
-            settings.mongodb_uri,
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
-        )
-        self.db = self.client[settings.mongodb_db_name]
         try:
+            self.client = AsyncIOMotorClient(
+                settings.mongodb_uri,
+                serverSelectionTimeoutMS=5000,
+                connectTimeoutMS=5000,
+            )
+            self.db = self.client[settings.mongodb_db_name]
             await self.client.admin.command("ping")
             await self._ensure_indexes()
             logger.info("Connected to MongoDB database '%s'.", settings.mongodb_db_name)
         except Exception as exc:
-            logger.warning("MongoDB ping/index setup failed at startup: %s", exc)
+            self.client = None
+            self.db = None
+            logger.warning("MongoDB connection/index setup failed at startup: %s", exc)
 
     async def disconnect(self) -> None:
         if self.client is not None:

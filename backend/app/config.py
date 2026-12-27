@@ -20,6 +20,14 @@ class Settings(BaseSettings):
     you_api_timeout_seconds: float = 45.0
     you_research_timeout_seconds: float = 90.0
 
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
+    groq_timeout_seconds: float = 30.0
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_timeout_seconds: float = 30.0
+
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_db_name: str = "offercheck"
 
@@ -41,6 +49,16 @@ class Settings(BaseSettings):
     def has_you_api_key(self) -> bool:
         key = (self.ydc_api_key or "").strip()
         return bool(key) and key != "your_you_com_api_key_here"
+
+    @property
+    def has_groq_api_key(self) -> bool:
+        key = (self.groq_api_key or "").strip()
+        return bool(key) and key != "your_groq_api_key_here"
+
+    @property
+    def has_gemini_api_key(self) -> bool:
+        key = (self.gemini_api_key or "").strip()
+        return bool(key) and key != "your_gemini_api_key_here"
 
 
 @lru_cache
